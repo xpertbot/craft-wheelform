@@ -2,9 +2,9 @@
 namespace wheelform\controllers;
 
 use Craft;
-use craft\helpers\Path;
 use craft\web\UploadedFile;
 use wheelform\Plugin;
+use wheelform\controllers\traits\CpPermissionsTrait;
 use wheelform\db\Form;
 use wheelform\db\FormField;
 use wheelform\helpers\ExportHelper;
@@ -12,13 +12,13 @@ use wheelform\models\tools\ImportFile;
 use Yii;
 use yii\base\Exception;
 use yii\helpers\Json;
-use yii\web\ForbiddenHttpException;
-use yii\web\NotFoundHttpException;
 use yii\web\Response;
 use yii\web\HttpException;
 
 class FormController extends BaseController
 {
+    use CpPermissionsTrait;
+
     protected $settings;
 
     public function init(): void
@@ -68,7 +68,6 @@ class FormController extends BaseController
     {
         $params = Craft::$app->getUrlManager()->getRouteParams();
         $form = null;
-        $user = Craft::$app->getUser();
 
         if (! empty($params['id'])) {
             $form = Form::findOne(intval($params['id']));
@@ -80,11 +79,7 @@ class FormController extends BaseController
             throw new HttpException(404);
         }
 
-        if (!$user->checkPermission('wheelform_change_all_forms_settings')) {
-            if (!$user->checkPermission('wheelform_change_settings_' . $form->id)) {
-                throw new ForbiddenHttpException('User is not permitted to perform this action');
-            }
-        }
+        $this->requireChangeSettingsPermission($form->id);
 
         $fieldTypes = Json::encode($this->getFieldTypes());
 
@@ -107,9 +102,11 @@ class FormController extends BaseController
         if (! empty($data['id'])) {
             $form = Form::findOne(intval($data['id']));
             if (empty($form)) {
-                throw new Exception(Craft::t('wheelform', 'No form exists with the ID “{id}”.', array('id' => $form->id)));
+                throw new Exception(Craft::t('wheelform', 'No form exists with the ID “{id}”.', array('id' => $data['id'])));
             }
+            $this->requireChangeSettingsPermission($form->id);
         } else {
+            $this->requirePermission('wheelform_new_form');
             $form = new Form();
         }
 
@@ -140,10 +137,11 @@ class FormController extends BaseController
                 if(empty($field['name'])) continue;
 
                 if(isset($field['id']) && intval($field['id']) > 0) {
-                    //update Field Values
-                    $formField = FormField::find()->where(['id' => $field['id']])->one();
+                    //update Field Values, only fields from this form
+                    $formField = FormField::find()->where(['id' => $field['id'], 'form_id' => $form->id])->one();
                     if(! empty($formField)) {
                         $formField->setAttributes($field, false);
+                        $formField->form_id = $form->id;
 
                         if($formField->validate()){
                             $formField->save();
@@ -195,8 +193,10 @@ class FormController extends BaseController
 
         $form = Form::findOne(intval($data['id']));
         if (empty($form)) {
-            throw new Exception(Craft::t('wheelform', 'No form exists with the ID “{id}”.', array('id' => $form->id)));
+            throw new Exception(Craft::t('wheelform', 'No form exists with the ID “{id}”.', array('id' => $data['id'])));
         }
+
+        $this->requireChangeSettingsPermission($form->id);
 
         return $this->asJson(['success' => $form->delete(), 'message' =>  Craft::t('wheelform', 'Form deleted.')]);
     }
@@ -217,7 +217,13 @@ class FormController extends BaseController
             throw new HttpException(404);
         }
 
+        $this->requireChangeSettingsPermission(intval($formId));
+
         $form = Form::find()->where(['id' => $formId])->with('fields')->one();
+        if (! $form) {
+            throw new HttpException(404);
+        }
+
         $data = [
             'id' => $form->id,
             'name' => $form->name,
@@ -260,13 +266,15 @@ class FormController extends BaseController
             throw new HttpException(404);
         }
         $params = $req->getRequiredBodyParam('params');
-        $form_id = $params['form_id'];
+        $form_id = intval($params['form_id'] ?? 0);
         $where = [];
 
         if(empty($form_id))
         {
-            throw new Exception(Craft::t('Form ID is required.', 'wheelform'));
+            throw new Exception(Craft::t('wheelform', 'Form ID is required.'));
         }
+
+        $this->requireChangeSettingsPermission($form_id);
 
         try {
             $exportHelper = new ExportHelper();
@@ -283,6 +291,7 @@ class FormController extends BaseController
         }
 
         $filename = pathinfo($jsonPath, PATHINFO_BASENAME);
+        $this->rememberDownload($filename);
 
         return $this->asJson([
             'jsonFile' => pathinfo($filename, PATHINFO_FILENAME)
@@ -295,13 +304,16 @@ class FormController extends BaseController
         $this->requireAcceptsJson();
 
         $req =  Craft::$app->getRequest();
-        $form_id = $req->post('form_id', NULL);
+        $form_id = intval($req->post('form_id'));
         if(empty($form_id)) {
             return $this->asJson([
                 'success' => false,
                 'errors' => [Craft::t('wheelform', 'Form ID is required')],
             ]);
         }
+
+        $this->requireChangeSettingsPermission($form_id);
+
         $fileModel = new ImportFile();
         $fileModel->jsonFile = UploadedFile::getInstanceByName('fields_file');
 
@@ -344,15 +356,8 @@ class FormController extends BaseController
     public function actionDownloadFile()
     {
         $filename = Craft::$app->getRequest()->getRequiredQueryParam('filename');
-        $filePath = Craft::$app->getPath()->getTempPath().DIRECTORY_SEPARATOR.$filename.'.json';
 
-        if (!is_file($filePath) || !Path::ensurePathIsContained($filePath)) {
-            throw new NotFoundHttpException(Craft::t('wheelform', 'Invalid json name: {filename}', [
-                'filename' => $filename
-            ]));
-        }
-
-        return Craft::$app->getResponse()->sendFile($filePath);
+        return $this->sendDownload($filename.'.json');
     }
 
     protected function getToDeleteIds(array $oldFields, array $newFields): array

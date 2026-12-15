@@ -3,10 +3,10 @@ namespace wheelform\controllers;
 
 use Craft;
 use craft\web\Controller;
-use craft\helpers\Path;
 use craft\helpers\DateTimeHelper;
 use craft\helpers\UrlHelper;
 
+use wheelform\controllers\traits\CpPermissionsTrait;
 use wheelform\db\Form;
 use wheelform\db\FormField;
 use wheelform\db\Message;
@@ -22,18 +22,13 @@ use yii\web\NotFoundHttpException;
 
 class EntriesController extends Controller
 {
+    use CpPermissionsTrait;
+
     public function actionIndex()
     {
         $params = Craft::$app->getUrlManager()->getRouteParams();
         $form_id = intval($params['id']);
-        $user = Craft::$app->getUser();
-
-        // if user cannot see all entries make sure he can see this specific form
-        if (!$user->checkPermission('wheelform_view_all_forms_entries')) {
-            if (!$user->checkPermission('wheelform_view_entries_' . $form_id)) {
-                throw new ForbiddenHttpException('User is not permitted to perform this action');
-            }
-        }
+        $this->requireViewEntriesPermission($form_id);
 
         $form = Form::findOne($form_id);
         if (! $form) {
@@ -86,6 +81,8 @@ class EntriesController extends Controller
             throw new HttpException(404);
         }
 
+        $this->requireViewEntriesPermission($message->form_id);
+
         $message->read = 1;
         $message->save();
 
@@ -109,7 +106,7 @@ class EntriesController extends Controller
 
         $entryId = Craft::$app->getRequest()->getRequiredBodyParam('entry_id');
         $readStatus = Craft::$app->getRequest()->getRequiredBodyParam('read_status');
-        $entry = Message::findOne($entryId);
+        $entry = $this->findEntry($entryId);
 
         $entry->read = intval($readStatus);
 
@@ -147,7 +144,7 @@ class EntriesController extends Controller
         $params = [
             'read' => $read_status,
         ];
-        $message_ids = $request->getBodyParam('message_id', []);
+        $message_ids = $this->findEntryIds($request->getBodyParam('message_id', []));
         $result = Message::updateAll($params, ['IN', "id", $message_ids]);
 
         if ($result === false) {
@@ -174,7 +171,7 @@ class EntriesController extends Controller
         $this->requirePostRequest();
 
         $entryId = Craft::$app->getRequest()->getRequiredBodyParam('entry_id');
-        $entry = Message::findOne($entryId);
+        $entry = $this->findEntry($entryId);
 
         if (! $entry->delete()) {
             if (Craft::$app->getRequest()->getAcceptsJson()) {
@@ -205,7 +202,7 @@ class EntriesController extends Controller
         $this->requirePostRequest();
 
         $request = Craft::$app->getRequest();
-        $message_ids = $request->getBodyParam('message_id', []);
+        $message_ids = $this->findEntryIds($request->getBodyParam('message_id', []));
 
         MessageValue::deleteAll(['in', 'message_id', $message_ids]);
         $result = Message::deleteAll(['in', 'id', $message_ids]);
@@ -228,13 +225,15 @@ class EntriesController extends Controller
     public function actionExport()
     {
         $params = Craft::$app->getRequest()->getRequiredBodyParam('params');
-        $form_id = $params['form_id'];
+        $form_id = intval($params['form_id'] ?? 0);
         $where = [];
 
         if(empty($form_id))
         {
-            throw new Exception(Craft::t('Form ID is required.', 'wheelform'));
+            throw new Exception(Craft::t('wheelform', 'Form ID is required.'));
         }
+
+        $this->requireViewEntriesPermission($form_id);
 
         try {
             $exportHelper = new ExportHelper();
@@ -264,6 +263,7 @@ class EntriesController extends Controller
         }
 
         $filename = pathinfo($csvPath, PATHINFO_BASENAME);
+        $this->rememberDownload($filename);
 
         return $this->asJson([
             'csvFile' => pathinfo($filename, PATHINFO_FILENAME)
@@ -274,14 +274,48 @@ class EntriesController extends Controller
     public function actionDownloadFile()
     {
         $filename = Craft::$app->getRequest()->getRequiredQueryParam('filename');
-        $filePath = Craft::$app->getPath()->getTempPath().DIRECTORY_SEPARATOR.$filename.'.csv';
 
-        if (!is_file($filePath) || !Path::ensurePathIsContained($filePath)) {
-            throw new NotFoundHttpException(Craft::t('wheelform', 'Invalid csv name: {filename}', [
-                'filename' => $filename
-            ]));
+        return $this->sendDownload($filename.'.csv');
+    }
+
+    /**
+     * Find entry and check user can view entries of its form
+     * @param string|int $entryId
+     * @return Message
+     * @throws NotFoundHttpException
+     * @throws ForbiddenHttpException
+     */
+    private function findEntry(string|int $entryId): Message
+    {
+        $entry = Message::findOne(intval($entryId));
+
+        if (! $entry) {
+            throw new NotFoundHttpException('Entry not found');
         }
 
-        return Craft::$app->getResponse()->sendFile($filePath);
+        $this->requireViewEntriesPermission($entry->form_id);
+
+        return $entry;
+    }
+
+    /**
+     * Find IDs of existing entries and check user can view entries of their forms
+     * @param array|string|int $entryIds
+     * @return array
+     * @throws ForbiddenHttpException
+     */
+    private function findEntryIds(array|string|int $entryIds): array
+    {
+        $entries = Message::find()
+            ->select(['id', 'form_id'])
+            ->where(['id' => array_map('intval', (array) $entryIds)])
+            ->asArray()
+            ->all();
+
+        foreach ($entries as $entry) {
+            $this->requireViewEntriesPermission($entry['form_id']);
+        }
+
+        return array_column($entries, 'id');
     }
 }
