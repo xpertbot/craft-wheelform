@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/) and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## 3.2.3 - 2026-12-15
+
+### Security
+- Entries and form actions now check the user's form permissions and require a control panel request. (Reported by Samuel)
+
 ## 3.2.2 - 2024-11-28
 
 ### Fix
